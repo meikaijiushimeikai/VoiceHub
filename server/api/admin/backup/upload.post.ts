@@ -4,10 +4,14 @@ import path from 'path'
 // @ts-ignore formidable 未随包提供类型声明
 import formidable from 'formidable'
 import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { rethrowSanitizedError } from '~~/server/utils/apiError'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
+import { sanitizeUploadedBackupFilename } from '~~/server/utils/backup-restore-policy'
 
 export default defineEventHandler(async (event) => {
+  const user = requireAdminRouteAccess(event)
   try {
-    const user = event.context.user
 
     // 创建备份目录
     const backupDir = path.join(process.cwd(), 'backups')
@@ -22,12 +26,9 @@ export default defineEventHandler(async (event) => {
       uploadDir: backupDir,
       keepExtensions: true,
       maxFileSize: 100 * 1024 * 1024, // 100MB
-      filter: ({ mimetype, originalFilename }: any) => {
-        // 只允许 JSON 文件
-        return (
-          mimetype === 'application/json' ||
-          (originalFilename && originalFilename.endsWith('.json'))
-        )
+      filter: ({ originalFilename }: any) => {
+        // 严格按 .json 后缀校验，避免仅凭客户端伪造 MIME 落盘任意扩展名文件
+        return typeof originalFilename === 'string' && originalFilename.trim().toLowerCase().endsWith('.json')
       }
     })
 
@@ -65,12 +66,17 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // 生成新的文件名
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+    // 生成新的文件名（确保满足备份下载与删除白名单）
+    const timestamp = getServerDate().toISOString().replace(/[:.]/g, '-')
     const originalName = uploadedFile.originalFilename || 'backup.json'
-    const fileExtension = path.extname(originalName)
-    const baseName = path.basename(originalName, fileExtension)
-    const newFilename = `uploaded-${baseName}-${timestamp}${fileExtension}`
+    const newFilename = sanitizeUploadedBackupFilename(originalName, timestamp)
+    if (!newFilename) {
+      await fs.unlink(uploadedFile.filepath)
+      throw createError({
+        statusCode: 400,
+        message: '备份文件名格式无效，仅允许 .json 文件'
+      })
+    }
     const newFilepath = path.join(backupDir, newFilename)
 
     // 移动文件到新位置
@@ -80,17 +86,17 @@ export default defineEventHandler(async (event) => {
     if (backupData.metadata) {
       // 新格式备份文件
       backupData.metadata.uploadedBy = user.username
-      backupData.metadata.uploadedAt = new Date().toISOString()
+      backupData.metadata.uploadedAt = getServerDate().toISOString()
       backupData.metadata.originalFilename = originalName
       backupData.metadata.creator = user.username // 确保创建者信息正确
     } else if (backupData.users) {
       // 旧格式备份文件，创建元数据
       backupData.metadata = {
         version: '0.1',
-        timestamp: backupData.timestamp || new Date().toISOString(),
+        timestamp: backupData.timestamp || getServerDate().toISOString(),
         creator: user.username,
         uploadedBy: user.username,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: getServerDate().toISOString(),
         originalFilename: originalName,
         description: '用户数据备份（上传）',
         tables: [{ name: 'users', recordCount: backupData.totalUsers || backupData.users.length }],
@@ -120,15 +126,11 @@ export default defineEventHandler(async (event) => {
         originalFilename: originalName,
         size: stats.size,
         uploadedBy: user.username,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: getServerDate().toISOString(),
         metadata: backupData.metadata || null
       }
     }
   } catch (error: any) {
-    console.error('上传备份文件失败:', error)
-    throw createError({
-      statusCode: error.statusCode || 500,
-      message: error.message || '上传备份文件失败'
-    })
+    rethrowSanitizedError(error, '上传备份文件失败', '上传备份文件失败:')
   }
 })
